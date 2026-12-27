@@ -8,6 +8,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 from typing import List, Optional, Tuple
 from urllib.parse import urlsplit
@@ -174,6 +175,12 @@ def resolverBinario(*nombres: str, ayuda: str = "") -> str:
         if ruta:
             return ruta
     raise RuntimeError(f"No se encontró '{nombres[0]}' en PATH." + (f" {ayuda}" if ayuda else ""))
+
+
+def sinActualizaciones(herramienta: str) -> List[str]:
+    """Префикс команды: инструмент без проверки обновлений (см. wrappers/noupdate.py)."""
+    raiz = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return [sys.executable, os.path.join(raiz, "wrappers", "noupdate.py"), herramienta]
 
 
 def _matar(proc: subprocess.Popen) -> None:

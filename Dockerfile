@@ -34,7 +34,8 @@ WORKDIR /app
 
 # Dependencias Python
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && sherlock --version && maigret --version
 
 # Código fuente
 COPY . .
@@ -47,9 +48,12 @@ RUN install -D -m 644 log/logEvent.py /usr/local/share/osintelegrambot/logEvent.
 RUN mkdir -p config log \
     && touch config/botToken.txt config/usersIDs.txt config/adminIDs.txt
 
-ENV CONFIG_DIR=/app/config
+ENV CONFIG_DIR=/app/config \
+    PORT=10000 \
+    PANEL_ENABLED=0 \
+    MAX_HEAVY_JOBS=1
 
-# Comprueba al arrancar que las herramientas están instaladas y repone las que falten
+# Проверяет наличие инструментов при старте (ничего не скачивает)
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 

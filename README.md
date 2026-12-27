@@ -77,6 +77,15 @@ Admin IDs cannot be removed with `/deluser` — edit the files by hand for that.
 
 ---
 
+## ☁️ Render (Free Web Service, Docker)
+
+New → Blueprint (uses `render.yaml`), or New → Web Service → Docker, health check path `/`.
+Set `BOT_TOKEN` and `ALLOWED_USER_IDS` (comma-separated Telegram IDs; empty or invalid = nobody gets in).
+The image starts with `docker-entrypoint.sh python main.py`. The web panel is off by default.
+Free instances spin down without inbound HTTP traffic, and their filesystem is not persistent.
+
+---
+
 ## 🐳 Quick Start (Docker)
 
 ### Option A: published image (no clone needed)

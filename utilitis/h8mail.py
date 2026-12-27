@@ -8,7 +8,7 @@ usage = "/h8mail <email>"
 
 
 def run(args: List[str]) -> Tuple[str, int]:
-    binario = common.resolverBinario("h8mail", ayuda="Instala con: pip install h8mail")
+    common.resolverBinario("h8mail", ayuda="Instala con: pip install h8mail")
     email = common.validarEmail(args, usage)
-    comando = [binario, "-t", email]
+    comando = common.sinActualizaciones("h8mail") + ["-t", email]
     return common.ejecutar(comando, nombre)

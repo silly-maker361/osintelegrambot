@@ -1,7 +1,6 @@
-python-telegram-bot>=20.0
-holehe
-h8mail
-theHarvester
-sherlock-project
-maigret
-wafw00f
+python-telegram-bot==22.8
+holehe==1.61
+h8mail==2.5.6
+sherlock-project==0.16.2
+maigret==0.6.7
+wafw00f==2.4.2

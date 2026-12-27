@@ -5,10 +5,10 @@ from utilitis import common
 
 nombre = "sherlock"
 usage = "/sherlock <usuario>"
-defaultArgs = ["--timeout", "10", "--print-found"]
+defaultArgs = ["--timeout", "10", "--print-found", "--local", "--no-color"]
 
 def run(args: List[str]) -> Tuple[str, int]:
-    binario = common.resolverBinario("sherlock")
+    common.resolverBinario("sherlock")
     usuario = common.validarUsuario(args, usage)
-    comando = [binario] + defaultArgs + [usuario]
+    comando = common.sinActualizaciones("sherlock") + defaultArgs + [usuario]
     return common.ejecutar(comando, nombre)
