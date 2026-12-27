@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 timeouts = {
     "whois": 20, "dns": 15, "ipinfo": 12, "nmap": 180, "gobuster": 180,
     "harvester": 120, "dnsrecon": 90, "whatweb": 30, "nikto": 120,
-    "sslscan": 30, "waf": 30, "exif": 30, "sherlock": 180, "maigret": 300,
+    "sslscan": 30, "waf": 30, "exif": 30, "sherlock": 300, "maigret": 300,
     "holehe": 120, "h8mail": 60, "emailrep": 15, "phone": 30,
     "recon": 0,  # informativo: recon encadena otras herramientas, cada una con su timeout
 }
@@ -180,7 +180,7 @@ def resolverBinario(*nombres: str, ayuda: str = "") -> str:
 def sinActualizaciones(herramienta: str) -> List[str]:
     """Префикс команды: инструмент без проверки обновлений (см. wrappers/noupdate.py)."""
     raiz = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return [sys.executable, os.path.join(raiz, "wrappers", "noupdate.py"), herramienta]
+    return [sys.executable, "-u", os.path.join(raiz, "wrappers", "noupdate.py"), herramienta]
 
 
 def _matar(proc: subprocess.Popen) -> None:

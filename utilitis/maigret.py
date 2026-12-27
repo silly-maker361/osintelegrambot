@@ -7,7 +7,7 @@ nombre = "maigret"
 usage = "/maigret <usuario>"
 # --no-autoupdate: не качать базу с GitHub; --no-recursion и -n берегут память/время на 512 МБ
 defaultArgs = ["--no-color", "--no-progressbar", "--no-autoupdate", "--no-recursion",
-               "--timeout", "10", "-n", "20",
+               "--timeout", "10", "-n", "10", "--top-sites", "200",
                "--dns-resolver", "threaded"]
 
 def run(args: List[str]) -> Tuple[str, int]:
