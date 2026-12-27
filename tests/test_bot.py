@@ -19,6 +19,9 @@ sys.path.insert(0, str(raiz))
 _tmp = tempfile.TemporaryDirectory()
 unittest.addModuleCleanup(_tmp.cleanup)
 os.environ["CONFIG_DIR"] = os.path.join(_tmp.name, "config")
+os.environ["ALLOWED_USER_IDS"] = "111"
+os.environ["ALLOW_USERS_FILE"] = "1"
+os.environ.pop("BOT_TOKEN", None)
 
 from log import logEvent as moduloLog  # noqa: E402
 
@@ -146,6 +149,31 @@ class Bot(unittest.TestCase):
             self.assertEqual(main.cargarAllowedUserIds(main.allowedUsersFile), [333])
             self.assertTrue(main.eliminarUsuarioPermitido(333))
         self.assertEqual(main.cargarAllowedUserIds(main.allowedUsersFile), [])
+
+
+class Whitelist(unittest.TestCase):
+    def testFailClosed(self):
+        import main
+        for valor in ["", "  ", ",", "abc", "1,abc", "-5", "0"]:
+            with self.subTest(valor=valor), mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": valor}):
+                self.assertEqual(main.cargarUsuarios(), [])
+
+    def testEnv(self):
+        import main
+        with mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": " 1, 2,1 "}), \
+                mock.patch.object(main, "usarFicheroUsuarios", False):
+            self.assertEqual(main.cargarUsuarios(), [1, 2])
+
+    def testHealthYRedaccion(self):
+        import healthcheck
+        srv = healthcheck.start(0)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        con = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+        con.request("GET", "/")
+        self.assertEqual(con.getresponse().status, 200)
+        con.close()
+        self.assertNotIn("A" * 35, moduloLog.redact("url/bot12345:" + "A" * 35 + "/getMe"))
 
 
 if __name__ == "__main__":

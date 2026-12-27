@@ -5,7 +5,10 @@ from utilitis import common
 
 nombre = "maigret"
 usage = "/maigret <usuario>"
-defaultArgs = ["--no-color", "--timeout", "10"]
+# --no-autoupdate: не качать базу с GitHub; --no-recursion и -n берегут память/время на 512 МБ
+defaultArgs = ["--no-color", "--no-progressbar", "--no-autoupdate", "--no-recursion",
+               "--timeout", "10", "-n", "20",
+               "--dns-resolver", "threaded"]
 
 def run(args: List[str]) -> Tuple[str, int]:
     binario = common.resolverBinario("maigret", ayuda="Instala con: pip install maigret")

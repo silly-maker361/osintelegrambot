@@ -9,6 +9,10 @@ services:
       - TZ=Europe/Madrid
       - CONFIG_DIR=/app/config
       - INSTALL_MODE=image
+      - BOT_TOKEN=${BOT_TOKEN:-}
+      - ALLOWED_USER_IDS=${ALLOWED_USER_IDS:-}
+      - ALLOW_USERS_FILE=${ALLOW_USERS_FILE:-}
+      - PANEL_ENABLED=1
       - PANEL_HOST=0.0.0.0
       - PANEL_PORT=${PANEL_PORT:-6050}
       - PANEL_USER=${PANEL_USER:-}

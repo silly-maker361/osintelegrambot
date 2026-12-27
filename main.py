@@ -4,6 +4,7 @@
 
 import asyncio
 import io
+import logging
 import os
 import re
 import shutil
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from datetime import datetime
 from typing import Optional, List, Callable, Tuple, Dict
 
@@ -19,7 +21,8 @@ from telegram import (BotCommand, BotCommandScopeChat, BotCommandScopeDefault, F
 from telegram.ext import (ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, TypeHandler, filters)
 
-from log.logEvent import logEvent
+import healthcheck
+from log.logEvent import logEvent, redact
 from webpanel.audit import Audit
 from webpanel.stats import Stats
 from webpanel.server import arrancarPanel
@@ -132,9 +135,27 @@ def cargarAdminUserIds(ruta: str, porDefecto: List[int]) -> List[int]:
         return ids
     return porDefecto[:1]
 
-botToken = cargarBotToken(botTokenFile)
-allowedUserIds = cargarAllowedUserIds(allowedUsersFile)
-adminUserIds = cargarAdminUserIds(adminUsersFile, allowedUserIds)
+def idsDeEntorno() -> List[int]:
+    """ALLOWED_USER_IDS: положительные числа через запятую. Любая ошибка = пустой список (fail-closed).
+    Значения в лог не пишутся: по ошибке сюда могли вставить токен."""
+    partes = [p.strip() for p in os.environ.get("ALLOWED_USER_IDS", "").split(",") if p.strip()]
+    if not all(re.fullmatch(r"[0-9]{1,19}", p) and int(p) > 0 for p in partes):
+        logEvent("ОШИБКА: ALLOWED_USER_IDS содержит нечисловое значение. Доступ запрещён всем.")
+        return []
+    return list(dict.fromkeys(int(p) for p in partes))
+
+# usersIDs.txt читается только при ALLOW_USERS_FILE=1 и только в дополнение к непустому env
+usarFicheroUsuarios = os.environ.get("ALLOW_USERS_FILE") == "1"
+
+def cargarUsuarios() -> List[int]:
+    ids = idsDeEntorno()
+    if ids and usarFicheroUsuarios:
+        ids = list(dict.fromkeys(ids + cargarAllowedUserIds(allowedUsersFile)))
+    return ids
+
+botToken = os.environ.get("BOT_TOKEN", "").strip() or cargarBotToken(botTokenFile)
+allowedUserIds = cargarUsuarios()
+adminUserIds = [u for u in cargarAdminUserIds(adminUsersFile, allowedUserIds) if u in allowedUserIds] or allowedUserIds[:1]
 # allowedUserIds lo modifican el bot y el panel (hilos distintos)
 lockUsuarios = threading.Lock()
 
@@ -147,7 +168,7 @@ def avisarConfig() -> None:
     if not botToken:
         logEvent(f"AVISO: falta token del bot. Ponlo en el panel web o en {botTokenFile}.")
     if not allowedUserIds:
-        logEvent(f"AVISO: no hay usuarios autorizados. Añádelos en el panel web o en {allowedUsersFile}.")
+        logEvent("ДОСТУП ЗАКРЫТ ДЛЯ ВСЕХ: ALLOWED_USER_IDS не задан, пуст или некорректен.")
 
 avisarConfig()
 
@@ -189,7 +210,7 @@ def parsearUserId(texto: str) -> Optional[int]:
 def anadirUsuarioPermitido(userId: int) -> bool:
     """Añade el userId a la whitelist (memoria + fichero). False si ya existía."""
     with lockUsuarios:
-        if userId in allowedUserIds:
+        if not usarFicheroUsuarios or not allowedUserIds or userId in allowedUserIds:
             return False
         os.makedirs(configDir, exist_ok=True)
         contenido = leerFicheroTexto(allowedUsersFile) or ""
@@ -203,7 +224,7 @@ def anadirUsuarioPermitido(userId: int) -> bool:
 def eliminarUsuarioPermitido(userId: int) -> bool:
     """Elimina el userId de la whitelist (memoria + fichero). False si no estaba."""
     with lockUsuarios:
-        if userId not in allowedUserIds:
+        if not usarFicheroUsuarios or userId not in allowedUserIds or userId in idsDeEntorno():
             return False
         allowedUserIds.remove(userId)
         os.makedirs(configDir, exist_ok=True)
@@ -242,7 +263,9 @@ async def filtroAcceso(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     """Primer filtro de todo update: si el usuario no está autorizado no se procesa nada
     (ni respuesta ni handlers). Solo se anota el contacto para poder autorizarlo desde el panel."""
     u = update.effective_user
-    if u and usuarioPermitido(u.id):
+    chat = update.effective_chat
+    # только личные чаты: в группе результаты увидели бы посторонние
+    if u and usuarioPermitido(u.id) and (chat is None or chat.type == "private"):
         return
     texto = (update.effective_message.text or "") if update.effective_message else ""
     comando = texto.split()[0].lstrip("/").split("@")[0] if texto.startswith("/") and texto.split() else "(mensaje)"
@@ -250,6 +273,9 @@ async def filtroAcceso(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         stats.recordContact(u.id, u.username, u.full_name, comando, False)
         audit.registrar(u.id, u.username, comando, None, "ignorado")
         logEvent(f"Ignorado user_id={u.id} (no autorizado)")
+    # пока бот не настроен, объясняем причину; при настроенном списке чужим не отвечаем
+    if not usuariosPermitidos() and chat and chat.type == "private" and update.effective_message:
+        await context.bot.send_message(chat_id=chat.id, text="Доступ закрыт: владелец бота не настроил список разрешённых пользователей.")
     raise ApplicationHandlerStop
 
 def chunkText(texto: str, maxLen: int) -> List[str]:
@@ -630,6 +656,10 @@ async def ejecutarTrabajo(update: Update, context: ContextTypes.DEFAULT_TYPE, co
     cacheGuardar(commandName, args, salida, exitCode)
 
     cabecera = f"Salida de {commandName} (exit {exitCode}) · {dur:.0f}s"
+    if commandName in ("sherlock", "maigret"):
+        # новое сообщение (с уведомлением) вместо редактирования сообщения о прогрессе
+        await responder(context, chatId, f"✅ /{commandName} завершён, результат ниже.", msg)
+        msg = None
     await enviarSalida(context, chatId, commandName, args, cabecera, salida, msg, tecladoPivotes(commandName, args))
     logEvent(f"[DEBUG] Salida de {commandName} enviada en {chatId} ({len(salida)} caracteres)")
 
@@ -781,6 +811,8 @@ def makeAdminHandler(commandName: str, accion: Callable[[Update, ContextTypes.DE
     return handler
 
 def accionAddUser(update: Update, context: ContextTypes.DEFAULT_TYPE, adminId: int) -> Tuple[str, str]:
+    if not usarFicheroUsuarios:
+        return ("Список доступа задаётся только через ALLOWED_USER_IDS.", f"/adduser отклонён, admin_id={adminId}")
     args = context.args or []
     if len(args) != 1:
         return ("Uso: /adduser <userID>", f"/adduser sin argumentos válidos por admin_id={adminId}")
@@ -800,6 +832,8 @@ def accionAddUser(update: Update, context: ContextTypes.DEFAULT_TYPE, adminId: i
     return (f"Usuario {nuevoId} autorizado.", f"Usuario {nuevoId} añadido a la whitelist por admin_id={adminId}")
 
 def accionDelUser(update: Update, context: ContextTypes.DEFAULT_TYPE, adminId: int) -> Tuple[str, str]:
+    if not usarFicheroUsuarios:
+        return ("Список доступа задаётся только через ALLOWED_USER_IDS.", f"/deluser отклонён, admin_id={adminId}")
     args = context.args or []
     if len(args) != 1:
         return ("Uso: /deluser <userID>", f"/deluser sin argumentos válidos por admin_id={adminId}")
@@ -901,7 +935,28 @@ async def publicarMenu(app) -> None:
 
 
 # MAIN
+class RedactingFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return redact(super().format(record))
+
+def configurarLogging() -> None:
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(RedactingFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logging.basicConfig(level=logging.WARNING, handlers=[handler], force=True)
+    # httpx на уровне INFO пишет URL Bot API вместе с токеном
+    for nombre in ("httpx", "httpcore"):
+        logging.getLogger(nombre).setLevel(logging.WARNING)
+
+def redactingExcepthook(tipo, exc, tb) -> None:
+    # PTB включает отклонённый токен в текст исключения
+    sys.stderr.write(redact("".join(traceback.format_exception(tipo, exc, tb))))
+
 def main() -> None:
+    sys.excepthook = redactingExcepthook
+    configurarLogging()
+    puerto = os.environ.get("PORT")
+    if puerto:
+        healthcheck.start(int(puerto))
     os.makedirs(os.path.dirname(logFilePath), exist_ok=True)
 
     hiloPanel = arrancarPanel(configDir, stats, audit, {
@@ -916,7 +971,7 @@ def main() -> None:
     if not botToken:
         print(f"AVISO: falta el token del bot. Configúralo en el panel web o en {botTokenFile}.")
         if hiloPanel is None:
-            raise SystemExit(1)
+            raise SystemExit("Задайте BOT_TOKEN")
         hiloPanel.join()  # esperar a que el panel guarde el token y reinicie
         return
 
