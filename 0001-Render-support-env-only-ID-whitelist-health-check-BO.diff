@@ -1,0 +1,665 @@
+From 367055e68334461b64a99960767ebe381127a29a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 13:02:38 +0000
+Subject: [PATCH] Render support: env-only ID whitelist, health check,
+ BOT_TOKEN env, no update checks, log redaction
+
+---
+ .env.example               |  4 ++
+ Dockerfile                 | 10 +++--
+ README.md                  |  9 +++++
+ docker-compose.yml         |  4 ++
+ docker-entrypoint.sh       | 78 +++++++++++---------------------------
+ healthcheck.py             | 30 +++++++++++++++
+ log/logEvent.py            | 13 +++++++
+ main.py                    | 73 ++++++++++++++++++++++++++++++-----
+ release/docker-compose.yml |  4 ++
+ render.yaml                | 12 ++++++
+ requirements.txt           | 13 +++----
+ tests/test_bot.py          | 28 ++++++++++++++
+ utilitis/common.py         |  7 ++++
+ utilitis/h8mail.py         |  4 +-
+ utilitis/holehe.py         |  4 +-
+ utilitis/maigret.py        |  5 ++-
+ utilitis/sherlock.py       |  6 +--
+ wrappers/noupdate.py       | 29 ++++++++++++++
+ 18 files changed, 250 insertions(+), 83 deletions(-)
+ create mode 100644 healthcheck.py
+ create mode 100644 render.yaml
+ create mode 100644 wrappers/noupdate.py
+
+diff --git a/.env.example b/.env.example
+index c535ef2..26288ed 100644
+--- a/.env.example
++++ b/.env.example
+@@ -9,3 +9,7 @@ PANEL_PASSWORD=
+ 
+ # Puerto del panel. No uses 6000: lo bloquean los navegadores.
+ PANEL_PORT=6050
++
++# Обязательно: Telegram ID через запятую. Пусто = доступ закрыт всем.
++ALLOWED_USER_IDS=
++BOT_TOKEN=
+diff --git a/Dockerfile b/Dockerfile
+index a0fd59c..c6807ae 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -34,7 +34,8 @@ WORKDIR /app
+ 
+ # Dependencias Python
+ COPY requirements.txt .
+-RUN pip install --no-cache-dir -r requirements.txt
++RUN pip install --no-cache-dir -r requirements.txt \
++    && sherlock --version && maigret --version
+ 
+ # Código fuente
+ COPY . .
+@@ -47,9 +48,12 @@ RUN install -D -m 644 log/logEvent.py /usr/local/share/osintelegrambot/logEvent.
+ RUN mkdir -p config log \
+     && touch config/botToken.txt config/usersIDs.txt config/adminIDs.txt
+ 
+-ENV CONFIG_DIR=/app/config
++ENV CONFIG_DIR=/app/config \
++    PORT=10000 \
++    PANEL_ENABLED=0 \
++    MAX_HEAVY_JOBS=1
+ 
+-# Comprueba al arrancar que las herramientas están instaladas y repone las que falten
++# Проверяет наличие инструментов при старте (ничего не скачивает)
+ COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+ 
+diff --git a/README.md b/README.md
+index 353552e..c81418e 100644
+--- a/README.md
++++ b/README.md
+@@ -77,6 +77,15 @@ Admin IDs cannot be removed with `/deluser` — edit the files by hand for that.
+ 
+ ---
+ 
++## ☁️ Render (Free Web Service, Docker)
++
++New → Blueprint (uses `render.yaml`), or New → Web Service → Docker, health check path `/`.
++Set `BOT_TOKEN` and `ALLOWED_USER_IDS` (comma-separated Telegram IDs; empty or invalid = nobody gets in).
++The image starts with `docker-entrypoint.sh python main.py`. The web panel is off by default.
++Free instances spin down without inbound HTTP traffic, and their filesystem is not persistent.
++
++---
++
+ ## 🐳 Quick Start (Docker)
+ 
+ ### Option A: published image (no clone needed)
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 2361725..2d0d834 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -8,6 +8,10 @@ services:
+     environment:
+       - TZ=Europe/Madrid
+       - CONFIG_DIR=/app/config
++      - BOT_TOKEN=${BOT_TOKEN:-}
++      - ALLOWED_USER_IDS=${ALLOWED_USER_IDS:-}
++      - ALLOW_USERS_FILE=${ALLOW_USERS_FILE:-}
++      - PANEL_ENABLED=1
+       - PANEL_HOST=0.0.0.0
+       - PANEL_PORT=${PANEL_PORT:-6050}
+       - PANEL_USER=${PANEL_USER:-}
+diff --git a/docker-entrypoint.sh b/docker-entrypoint.sh
+index 9e64dea..99e47ce 100644
+--- a/docker-entrypoint.sh
++++ b/docker-entrypoint.sh
+@@ -1,68 +1,34 @@
+ #!/bin/sh
+-# Al arrancar el contenedor comprueba que cada herramienta externa está instalada
+-# y, si falta alguna, intenta instalarla. Nunca bloquea el arranque: lo que no se
+-# pueda instalar se avisa y el bot arranca igualmente (ese comando dará error).
++# Проверяет инструменты и запускает бота. Ничего не устанавливает.
+ 
+ faltan=""
+ 
+ tiene() { command -v "$1" >/dev/null 2>&1; }
+ 
+-apt_ok=0
+-apt_instalar() {
+-    if [ "$apt_ok" -eq 0 ]; then
+-        apt-get update >/dev/null 2>&1 && apt_ok=1
+-    fi
+-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$1" >/dev/null 2>&1
+-}
+-
+-# binario  método  paquete/origen
++# только проверка: установка в рантайме = лишние внешние запросы
+ asegurar() {
+-    bin="$1"; metodo="$2"; origen="$3"
+-    tiene "$bin" && return 0
+-    echo "[tools] Falta '$bin', instalando ($metodo: $origen)..."
+-    case "$metodo" in
+-        apt) apt_instalar "$origen" ;;
+-        pip) pip install --no-cache-dir "$origen" >/dev/null 2>&1 ;;
+-        phoneinfoga)
+-            case "$(uname -m)" in aarch64) a=arm64;; armv7l) a=armv7;; i686|i386) a=i386;; *) a=x86_64;; esac
+-            curl -fsSL "https://github.com/sundowndev/phoneinfoga/releases/latest/download/phoneinfoga_Linux_$a.tar.gz" \
+-                | tar -xz -C /usr/local/bin phoneinfoga
+-            ;;
+-        nikto)
+-            apt_instalar perl; apt_instalar libnet-ssleay-perl
+-            mkdir -p /opt/nikto \
+-                && curl -fsSL https://github.com/sullo/nikto/archive/HEAD.tar.gz \
+-                    | tar -xz --strip-components=1 -C /opt/nikto \
+-                && ln -sf /opt/nikto/program/nikto.pl /usr/local/bin/nikto \
+-                && chmod +x /opt/nikto/program/nikto.pl
+-            ;;
+-    esac
+-    if tiene "$bin"; then
+-        echo "[tools] '$bin' instalado."
+-    else
+-        echo "[tools] AVISO: no se pudo instalar '$bin'." >&2
+-        faltan="$faltan $bin"
+-    fi
++    tiene "$1" && return 0
++    echo "[tools] AVISO: '$1' не установлен." >&2
++    faltan="$faltan $1"
+ }
+ 
+-asegurar nmap         apt  nmap
+-asegurar gobuster     apt  gobuster
+-asegurar dirb         apt  dirb
+-asegurar nikto        nikto -
+-asegurar whatweb      apt  whatweb
+-asegurar sslscan      apt  sslscan
+-asegurar dnsrecon     apt  dnsrecon
+-asegurar curl         apt  curl
+-asegurar whois        apt  whois
+-asegurar dig          apt  dnsutils
+-asegurar exiftool     apt  libimage-exiftool-perl
+-asegurar phoneinfoga  phoneinfoga -
+-asegurar holehe       pip  holehe
+-asegurar h8mail       pip  h8mail
+-asegurar theHarvester pip  theHarvester
+-asegurar sherlock     pip  sherlock-project
+-asegurar maigret      pip  maigret
+-asegurar wafw00f      pip  wafw00f
++asegurar nmap
++asegurar gobuster
++asegurar dirb
++asegurar nikto
++asegurar whatweb
++asegurar sslscan
++asegurar dnsrecon
++asegurar curl
++asegurar whois
++asegurar dig
++asegurar exiftool
++asegurar phoneinfoga
++asegurar holehe
++asegurar h8mail
++asegurar sherlock
++asegurar maigret
++asegurar wafw00f
+ 
+ if [ -n "$faltan" ]; then
+     echo "[tools] Herramientas no disponibles:$faltan" >&2
+diff --git a/healthcheck.py b/healthcheck.py
+new file mode 100644
+index 0000000..20906d6
+--- /dev/null
++++ b/healthcheck.py
+@@ -0,0 +1,30 @@
++# -*- coding: utf-8 -*-
++"""Минимальный HTTP-сервер для health check Render: 200 OK на 0.0.0.0:$PORT, в отдельном потоке."""
++import threading
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++
++
++class Handler(BaseHTTPRequestHandler):
++    def _reply(self, body: bool) -> None:
++        ok = self.path.split("?")[0] == "/"
++        self.send_response(200 if ok else 404)
++        self.send_header("Content-Type", "text/plain")
++        self.send_header("Content-Length", "2")
++        self.end_headers()
++        if body:
++            self.wfile.write(b"OK" if ok else b"NO")
++
++    def do_GET(self):
++        self._reply(True)
++
++    def do_HEAD(self):
++        self._reply(False)
++
++    def log_message(self, *args):
++        pass
++
++
++def start(port: int) -> ThreadingHTTPServer:
++    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
++    threading.Thread(target=server.serve_forever, daemon=True, name="health").start()
++    return server
+diff --git a/log/logEvent.py b/log/logEvent.py
+index dcb9133..14066cb 100644
+--- a/log/logEvent.py
++++ b/log/logEvent.py
+@@ -1,5 +1,7 @@
+ # config/logEvent.py
+ 
++import os
++import re
+ from pathlib import Path
+ from datetime import datetime
+ 
+@@ -11,7 +13,18 @@ def setLogFileName(fileName: str):
+     global currentLogFile
+     currentLogFile = Path(__file__).resolve().parent / fileName
+ 
++_tokenRe = re.compile(r"\d{5,}:[A-Za-z0-9_-]{30,}")
++
++def redact(text: str) -> str:
++    """Убирает всё похожее на токен бота (и сам BOT_TOKEN) из текста."""
++    token = os.environ.get("BOT_TOKEN", "").strip()
++    if token:
++        text = text.replace(token, "<redacted>")
++    return _tokenRe.sub("<redacted>", text)
++
+ def logEvent(eventMsg: str):
++    eventMsg = redact(str(eventMsg))
++    print(eventMsg, flush=True)
+     try:
+         currentLogFile.parent.mkdir(parents=True, exist_ok=True)
+         timestamp = datetime.now().isoformat(timespec="seconds")
+diff --git a/main.py b/main.py
+index a205d75..52900da 100644
+--- a/main.py
++++ b/main.py
+@@ -4,6 +4,7 @@
+ 
+ import asyncio
+ import io
++import logging
+ import os
+ import re
+ import shutil
+@@ -11,6 +12,7 @@ import sys
+ import tempfile
+ import threading
+ import time
++import traceback
+ from datetime import datetime
+ from typing import Optional, List, Callable, Tuple, Dict
+ 
+@@ -19,7 +21,8 @@ from telegram import (BotCommand, BotCommandScopeChat, BotCommandScopeDefault, F
+ from telegram.ext import (ApplicationBuilder, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
+                           ContextTypes, MessageHandler, TypeHandler, filters)
+ 
+-from log.logEvent import logEvent
++import healthcheck
++from log.logEvent import logEvent, redact
+ from webpanel.audit import Audit
+ from webpanel.stats import Stats
+ from webpanel.server import arrancarPanel
+@@ -132,9 +135,27 @@ def cargarAdminUserIds(ruta: str, porDefecto: List[int]) -> List[int]:
+         return ids
+     return porDefecto[:1]
+ 
+-botToken = cargarBotToken(botTokenFile)
+-allowedUserIds = cargarAllowedUserIds(allowedUsersFile)
+-adminUserIds = cargarAdminUserIds(adminUsersFile, allowedUserIds)
++def idsDeEntorno() -> List[int]:
++    """ALLOWED_USER_IDS: положительные числа через запятую. Любая ошибка = пустой список (fail-closed).
++    Значения в лог не пишутся: по ошибке сюда могли вставить токен."""
++    partes = [p.strip() for p in os.environ.get("ALLOWED_USER_IDS", "").split(",") if p.strip()]
++    if not all(re.fullmatch(r"[0-9]{1,19}", p) and int(p) > 0 for p in partes):
++        logEvent("ОШИБКА: ALLOWED_USER_IDS содержит нечисловое значение. Доступ запрещён всем.")
++        return []
++    return list(dict.fromkeys(int(p) for p in partes))
++
++# usersIDs.txt читается только при ALLOW_USERS_FILE=1 и только в дополнение к непустому env
++usarFicheroUsuarios = os.environ.get("ALLOW_USERS_FILE") == "1"
++
++def cargarUsuarios() -> List[int]:
++    ids = idsDeEntorno()
++    if ids and usarFicheroUsuarios:
++        ids = list(dict.fromkeys(ids + cargarAllowedUserIds(allowedUsersFile)))
++    return ids
++
++botToken = os.environ.get("BOT_TOKEN", "").strip() or cargarBotToken(botTokenFile)
++allowedUserIds = cargarUsuarios()
++adminUserIds = [u for u in cargarAdminUserIds(adminUsersFile, allowedUserIds) if u in allowedUserIds] or allowedUserIds[:1]
+ # allowedUserIds lo modifican el bot y el panel (hilos distintos)
+ lockUsuarios = threading.Lock()
+ 
+@@ -147,7 +168,7 @@ def avisarConfig() -> None:
+     if not botToken:
+         logEvent(f"AVISO: falta token del bot. Ponlo en el panel web o en {botTokenFile}.")
+     if not allowedUserIds:
+-        logEvent(f"AVISO: no hay usuarios autorizados. Añádelos en el panel web o en {allowedUsersFile}.")
++        logEvent("ДОСТУП ЗАКРЫТ ДЛЯ ВСЕХ: ALLOWED_USER_IDS не задан, пуст или некорректен.")
+ 
+ avisarConfig()
+ 
+@@ -189,7 +210,7 @@ def parsearUserId(texto: str) -> Optional[int]:
+ def anadirUsuarioPermitido(userId: int) -> bool:
+     """Añade el userId a la whitelist (memoria + fichero). False si ya existía."""
+     with lockUsuarios:
+-        if userId in allowedUserIds:
++        if not usarFicheroUsuarios or not allowedUserIds or userId in allowedUserIds:
+             return False
+         os.makedirs(configDir, exist_ok=True)
+         contenido = leerFicheroTexto(allowedUsersFile) or ""
+@@ -203,7 +224,7 @@ def anadirUsuarioPermitido(userId: int) -> bool:
+ def eliminarUsuarioPermitido(userId: int) -> bool:
+     """Elimina el userId de la whitelist (memoria + fichero). False si no estaba."""
+     with lockUsuarios:
+-        if userId not in allowedUserIds:
++        if not usarFicheroUsuarios or userId not in allowedUserIds or userId in idsDeEntorno():
+             return False
+         allowedUserIds.remove(userId)
+         os.makedirs(configDir, exist_ok=True)
+@@ -242,7 +263,9 @@ async def filtroAcceso(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
+     """Primer filtro de todo update: si el usuario no está autorizado no se procesa nada
+     (ni respuesta ni handlers). Solo se anota el contacto para poder autorizarlo desde el panel."""
+     u = update.effective_user
+-    if u and usuarioPermitido(u.id):
++    chat = update.effective_chat
++    # только личные чаты: в группе результаты увидели бы посторонние
++    if u and usuarioPermitido(u.id) and (chat is None or chat.type == "private"):
+         return
+     texto = (update.effective_message.text or "") if update.effective_message else ""
+     comando = texto.split()[0].lstrip("/").split("@")[0] if texto.startswith("/") and texto.split() else "(mensaje)"
+@@ -250,6 +273,9 @@ async def filtroAcceso(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
+         stats.recordContact(u.id, u.username, u.full_name, comando, False)
+         audit.registrar(u.id, u.username, comando, None, "ignorado")
+         logEvent(f"Ignorado user_id={u.id} (no autorizado)")
++    # пока бот не настроен, объясняем причину; при настроенном списке чужим не отвечаем
++    if not usuariosPermitidos() and chat and chat.type == "private" and update.effective_message:
++        await context.bot.send_message(chat_id=chat.id, text="Доступ закрыт: владелец бота не настроил список разрешённых пользователей.")
+     raise ApplicationHandlerStop
+ 
+ def chunkText(texto: str, maxLen: int) -> List[str]:
+@@ -630,6 +656,10 @@ async def ejecutarTrabajo(update: Update, context: ContextTypes.DEFAULT_TYPE, co
+     cacheGuardar(commandName, args, salida, exitCode)
+ 
+     cabecera = f"Salida de {commandName} (exit {exitCode}) · {dur:.0f}s"
++    if commandName in ("sherlock", "maigret"):
++        # новое сообщение (с уведомлением) вместо редактирования сообщения о прогрессе
++        await responder(context, chatId, f"✅ /{commandName} завершён, результат ниже.", msg)
++        msg = None
+     await enviarSalida(context, chatId, commandName, args, cabecera, salida, msg, tecladoPivotes(commandName, args))
+     logEvent(f"[DEBUG] Salida de {commandName} enviada en {chatId} ({len(salida)} caracteres)")
+ 
+@@ -781,6 +811,8 @@ def makeAdminHandler(commandName: str, accion: Callable[[Update, ContextTypes.DE
+     return handler
+ 
+ def accionAddUser(update: Update, context: ContextTypes.DEFAULT_TYPE, adminId: int) -> Tuple[str, str]:
++    if not usarFicheroUsuarios:
++        return ("Список доступа задаётся только через ALLOWED_USER_IDS.", f"/adduser отклонён, admin_id={adminId}")
+     args = context.args or []
+     if len(args) != 1:
+         return ("Uso: /adduser <userID>", f"/adduser sin argumentos válidos por admin_id={adminId}")
+@@ -800,6 +832,8 @@ def accionAddUser(update: Update, context: ContextTypes.DEFAULT_TYPE, adminId: i
+     return (f"Usuario {nuevoId} autorizado.", f"Usuario {nuevoId} añadido a la whitelist por admin_id={adminId}")
+ 
+ def accionDelUser(update: Update, context: ContextTypes.DEFAULT_TYPE, adminId: int) -> Tuple[str, str]:
++    if not usarFicheroUsuarios:
++        return ("Список доступа задаётся только через ALLOWED_USER_IDS.", f"/deluser отклонён, admin_id={adminId}")
+     args = context.args or []
+     if len(args) != 1:
+         return ("Uso: /deluser <userID>", f"/deluser sin argumentos válidos por admin_id={adminId}")
+@@ -901,7 +935,28 @@ async def publicarMenu(app) -> None:
+ 
+ 
+ # MAIN
++class RedactingFormatter(logging.Formatter):
++    def format(self, record: logging.LogRecord) -> str:
++        return redact(super().format(record))
++
++def configurarLogging() -> None:
++    handler = logging.StreamHandler(sys.stdout)
++    handler.setFormatter(RedactingFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
++    logging.basicConfig(level=logging.WARNING, handlers=[handler], force=True)
++    # httpx на уровне INFO пишет URL Bot API вместе с токеном
++    for nombre in ("httpx", "httpcore"):
++        logging.getLogger(nombre).setLevel(logging.WARNING)
++
++def redactingExcepthook(tipo, exc, tb) -> None:
++    # PTB включает отклонённый токен в текст исключения
++    sys.stderr.write(redact("".join(traceback.format_exception(tipo, exc, tb))))
++
+ def main() -> None:
++    sys.excepthook = redactingExcepthook
++    configurarLogging()
++    puerto = os.environ.get("PORT")
++    if puerto:
++        healthcheck.start(int(puerto))
+     os.makedirs(os.path.dirname(logFilePath), exist_ok=True)
+ 
+     hiloPanel = arrancarPanel(configDir, stats, audit, {
+@@ -916,7 +971,7 @@ def main() -> None:
+     if not botToken:
+         print(f"AVISO: falta el token del bot. Configúralo en el panel web o en {botTokenFile}.")
+         if hiloPanel is None:
+-            raise SystemExit(1)
++            raise SystemExit("Задайте BOT_TOKEN")
+         hiloPanel.join()  # esperar a que el panel guarde el token y reinicie
+         return
+ 
+diff --git a/release/docker-compose.yml b/release/docker-compose.yml
+index ad730d5..4ca125a 100644
+--- a/release/docker-compose.yml
++++ b/release/docker-compose.yml
+@@ -9,6 +9,10 @@ services:
+       - TZ=Europe/Madrid
+       - CONFIG_DIR=/app/config
+       - INSTALL_MODE=image
++      - BOT_TOKEN=${BOT_TOKEN:-}
++      - ALLOWED_USER_IDS=${ALLOWED_USER_IDS:-}
++      - ALLOW_USERS_FILE=${ALLOW_USERS_FILE:-}
++      - PANEL_ENABLED=1
+       - PANEL_HOST=0.0.0.0
+       - PANEL_PORT=${PANEL_PORT:-6050}
+       - PANEL_USER=${PANEL_USER:-}
+diff --git a/render.yaml b/render.yaml
+new file mode 100644
+index 0000000..e6e8369
+--- /dev/null
++++ b/render.yaml
+@@ -0,0 +1,12 @@
++services:
++  - type: web
++    name: osint-telegram-bot
++    runtime: docker
++    plan: free
++    dockerfilePath: ./Dockerfile
++    healthCheckPath: /
++    envVars:
++      - key: BOT_TOKEN
++        sync: false
++      - key: ALLOWED_USER_IDS
++        sync: false
+diff --git a/requirements.txt b/requirements.txt
+index da60ea0..83d5b76 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,7 +1,6 @@
+-python-telegram-bot>=20.0
+-holehe
+-h8mail
+-theHarvester
+-sherlock-project
+-maigret
+-wafw00f
++python-telegram-bot==22.8
++holehe==1.61
++h8mail==2.5.6
++sherlock-project==0.16.2
++maigret==0.6.7
++wafw00f==2.4.2
+diff --git a/tests/test_bot.py b/tests/test_bot.py
+index 0a0392a..126616c 100644
+--- a/tests/test_bot.py
++++ b/tests/test_bot.py
+@@ -19,6 +19,9 @@ sys.path.insert(0, str(raiz))
+ _tmp = tempfile.TemporaryDirectory()
+ unittest.addModuleCleanup(_tmp.cleanup)
+ os.environ["CONFIG_DIR"] = os.path.join(_tmp.name, "config")
++os.environ["ALLOWED_USER_IDS"] = "111"
++os.environ["ALLOW_USERS_FILE"] = "1"
++os.environ.pop("BOT_TOKEN", None)
+ 
+ from log import logEvent as moduloLog  # noqa: E402
+ 
+@@ -148,5 +151,30 @@ class Bot(unittest.TestCase):
+         self.assertEqual(main.cargarAllowedUserIds(main.allowedUsersFile), [])
+ 
+ 
++class Whitelist(unittest.TestCase):
++    def testFailClosed(self):
++        import main
++        for valor in ["", "  ", ",", "abc", "1,abc", "-5", "0"]:
++            with self.subTest(valor=valor), mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": valor}):
++                self.assertEqual(main.cargarUsuarios(), [])
++
++    def testEnv(self):
++        import main
++        with mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": " 1, 2,1 "}), \
++                mock.patch.object(main, "usarFicheroUsuarios", False):
++            self.assertEqual(main.cargarUsuarios(), [1, 2])
++
++    def testHealthYRedaccion(self):
++        import healthcheck
++        srv = healthcheck.start(0)
++        self.addCleanup(srv.server_close)
++        self.addCleanup(srv.shutdown)
++        con = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
++        con.request("GET", "/")
++        self.assertEqual(con.getresponse().status, 200)
++        con.close()
++        self.assertNotIn("A" * 35, moduloLog.redact("url/bot12345:" + "A" * 35 + "/getMe"))
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/utilitis/common.py b/utilitis/common.py
+index e8feb66..6b652ce 100644
+--- a/utilitis/common.py
++++ b/utilitis/common.py
+@@ -8,6 +8,7 @@ import re
+ import shutil
+ import signal
+ import subprocess
++import sys
+ import threading
+ from typing import List, Optional, Tuple
+ from urllib.parse import urlsplit
+@@ -176,6 +177,12 @@ def resolverBinario(*nombres: str, ayuda: str = "") -> str:
+     raise RuntimeError(f"No se encontró '{nombres[0]}' en PATH." + (f" {ayuda}" if ayuda else ""))
+ 
+ 
++def sinActualizaciones(herramienta: str) -> List[str]:
++    """Префикс команды: инструмент без проверки обновлений (см. wrappers/noupdate.py)."""
++    raiz = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++    return [sys.executable, os.path.join(raiz, "wrappers", "noupdate.py"), herramienta]
++
++
+ def _matar(proc: subprocess.Popen) -> None:
+     """Mata el proceso y sus hijos (las herramientas suelen lanzar subprocesos)."""
+     try:
+diff --git a/utilitis/h8mail.py b/utilitis/h8mail.py
+index 5e08abf..519e6e9 100644
+--- a/utilitis/h8mail.py
++++ b/utilitis/h8mail.py
+@@ -8,7 +8,7 @@ usage = "/h8mail <email>"
+ 
+ 
+ def run(args: List[str]) -> Tuple[str, int]:
+-    binario = common.resolverBinario("h8mail", ayuda="Instala con: pip install h8mail")
++    common.resolverBinario("h8mail", ayuda="Instala con: pip install h8mail")
+     email = common.validarEmail(args, usage)
+-    comando = [binario, "-t", email]
++    comando = common.sinActualizaciones("h8mail") + ["-t", email]
+     return common.ejecutar(comando, nombre)
+diff --git a/utilitis/holehe.py b/utilitis/holehe.py
+index 0b57b2e..96def23 100644
+--- a/utilitis/holehe.py
++++ b/utilitis/holehe.py
+@@ -8,7 +8,7 @@ usage = "/holehe <email>"
+ 
+ 
+ def run(args: List[str]) -> Tuple[str, int]:
+-    binario = common.resolverBinario("holehe", ayuda="Instala con: pip install holehe")
++    common.resolverBinario("holehe", ayuda="Instala con: pip install holehe")
+     email = common.validarEmail(args, usage)
+-    comando = [binario, email]
++    comando = common.sinActualizaciones("holehe") + [email]
+     return common.ejecutar(comando, nombre)
+diff --git a/utilitis/maigret.py b/utilitis/maigret.py
+index b557bd6..7d7939e 100644
+--- a/utilitis/maigret.py
++++ b/utilitis/maigret.py
+@@ -5,7 +5,10 @@ from utilitis import common
+ 
+ nombre = "maigret"
+ usage = "/maigret <usuario>"
+-defaultArgs = ["--no-color", "--timeout", "10"]
++# --no-autoupdate: не качать базу с GitHub; --no-recursion и -n берегут память/время на 512 МБ
++defaultArgs = ["--no-color", "--no-progressbar", "--no-autoupdate", "--no-recursion",
++               "--timeout", "10", "-n", "20",
++               "--dns-resolver", "threaded"]
+ 
+ def run(args: List[str]) -> Tuple[str, int]:
+     binario = common.resolverBinario("maigret", ayuda="Instala con: pip install maigret")
+diff --git a/utilitis/sherlock.py b/utilitis/sherlock.py
+index 1a5cf63..c69f059 100644
+--- a/utilitis/sherlock.py
++++ b/utilitis/sherlock.py
+@@ -5,10 +5,10 @@ from utilitis import common
+ 
+ nombre = "sherlock"
+ usage = "/sherlock <usuario>"
+-defaultArgs = ["--timeout", "10", "--print-found"]
++defaultArgs = ["--timeout", "10", "--print-found", "--local", "--no-color"]
+ 
+ def run(args: List[str]) -> Tuple[str, int]:
+-    binario = common.resolverBinario("sherlock")
++    common.resolverBinario("sherlock")
+     usuario = common.validarUsuario(args, usage)
+-    comando = [binario] + defaultArgs + [usuario]
++    comando = common.sinActualizaciones("sherlock") + defaultArgs + [usuario]
+     return common.ejecutar(comando, nombre)
+diff --git a/wrappers/noupdate.py b/wrappers/noupdate.py
+new file mode 100644
+index 0000000..8042d0c
+--- /dev/null
++++ b/wrappers/noupdate.py
+@@ -0,0 +1,29 @@
++# -*- coding: utf-8 -*-
++"""Запуск sherlock/holehe/h8mail без их проверок обновлений (лишние внешние запросы).
++
++holehe при старте ходит на PyPI и может сам сделать `pip install --upgrade`."""
++import json
++import sys
++import types
++
++tool = sys.argv[1]
++sys.argv = [tool] + sys.argv[2:]
++
++if tool == "holehe":
++    from holehe import core
++    core.check_update = lambda: None
++    core.main()
++elif tool == "h8mail":
++    from h8mail.utils import run
++    run.check_latest_version = lambda: None
++    from h8mail.__main__ import main
++    main()
++elif tool == "sherlock":
++    from sherlock_project import sherlock as s
++    latest = json.dumps({"tag_name": "v" + s.__version__})
++    # подменяется только get (проверка версии); session() и прочее остаются настоящими
++    s.requests = types.SimpleNamespace(**{**vars(s.requests),
++                                          "get": lambda *a, **k: types.SimpleNamespace(text=latest)})
++    s.main()
++else:
++    sys.exit("unknown tool")
+-- 
+2.43.0
+
